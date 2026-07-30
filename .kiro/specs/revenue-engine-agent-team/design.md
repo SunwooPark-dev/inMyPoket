@@ -41,6 +41,9 @@ Revenue_Engine은 10개의 전문 에이전트와 1개의 Orchestrator로 구성
 | 21 | 에이전트 시간 예산과 Orchestrator 중단 임계값이 동일(여유 0초) | Opportunity_Scout 예산 240초로 축소, 중단 임계값 300초와 60초 여유 확보 |
 | 22 | 월 집계 기간·월 누적 창의 정의 부재로 판정이 구현 의존 | 지표 월 집계 기간과 승인 월 누적 창을 UTC 절대 시각으로 정의 |
 | 23 | 시스템의 안전 임계 불변식이 속성으로 미검증 | Property 25~28(안전 속성) 추가 |
+| 24 | 기회 식별자 재사용의 판정 수단 미정 — 후보 생성 자체의 결정론 요구는 비현실적 | 중복 판정 키(정규화 내용 해시) + Identity_Registry 조회로 동일성만 결정론화, 생성 비결정론은 명시적으로 허용 |
+| 25 | 체크포인트 영속 저장 기술과 "저장 확정" 시점의 정의 부재 | Persistence_Port 계약 + SQLite 기본 어댑터, 커밋 확정 시각 반환, 커밋 지연을 단계 예산 내부에 흡수 |
+| 26 | 240초 탐색 예산 소진 시 동작 미정의 | 240초를 Opportunity_Scout 자체 하드 캡으로 강제하고 부분 결과 + 우아한 축소 사다리 적용 |
 
 
 ## Architecture
@@ -341,18 +344,16 @@ stateDiagram-v2
 **표시 단위**: 시간 - 소수점 1자리 (예: 2.5시간 = 150분)  
 **변환 공식**: `display_hours = internal_minutes / 60`, 소수점 1자리 반올림
 
-R8.2의 "0.5시간 이상 40시간 이하"는 내부적으로 30분 이상 2400분 이하로 저장한다.  
-R15의 "시간 단위 정수"는 직렬화 출력 시 `internal_minutes / 60`을 정수로 반올림하여 표시한다.
+R8.2는 예상 소요 시간을 "30분 이상 2400분 이하의 분 단위 정수"로 직접 규정한다. 요구사항 값과 내부 저장 단위가 이미 동일하므로 입력 측 단위 환산은 존재하지 않으며, 이 설계에서 정의하는 변환은 표시 변환(분 → 시간, 소수점 첫째 자리) 하나뿐이다.  
+R15.1도 직렬화 출력의 예상 소요 시간을 "분 단위 정수"로 규정하고 R15.8의 파서 검증 역시 30 이상 2400 이하의 정수(분)를 기준으로 하므로, 직렬화·파싱 경로에서는 시간 단위 환산을 수행하지 않는다. 따라서 시간 단위 정수를 산출하는 `toSerializationHours`는 호출처가 없어 정의하지 않으며, 변환 헬퍼는 표시용 `toDisplayHours` 하나만 유지한다.
 
 ```typescript
 // 시간 값 타입
 type DurationMinutes = number; // 정수, 단위: 분
 function toDisplayHours(minutes: DurationMinutes): number {
-  return Math.round(minutes / 6) / 10; // 소수점 1자리
+  return Math.round(minutes / 6) / 10; // 소수점 1자리 (사용자 표시 전용)
 }
-function toSerializationHours(minutes: DurationMinutes): number {
-  return Math.round(minutes / 60); // 정수 (R15 직렬화용)
-}
+// 직렬화(R15.1)는 분 단위 정수를 그대로 출력하므로 시간 환산 헬퍼를 두지 않는다
 ```
 
 ### User_Profile
@@ -469,6 +470,97 @@ interface ValidationExperiment {
 }
 ```
 
+
+### 기회 동일성 판정 메커니즘 [이슈 #24 해결]
+
+R2.15는 후보 **생성**의 결정론을 요구하지 않는다. 동일 User_Profile로 반복 탐색해도 후보 집합은 달라질 수 있으며, 이는 설계상 허용된 비결정론이다. 결정론이 요구되는 대상은 **동일성 판정**뿐이다: 중복 판정 키 도출(R2.13)과 Identity_Registry 조회(R2.14)만 결정론적이어야 한다.
+
+#### 중복 판정 키 도출 (R2.13)
+
+중복 판정 키는 기회 후보의 세 필드 — **도메인**, **수익 모델 유형**, **핵심 제공 가치** — 만을 입력으로 한다. 설명 문장, 근거 목록, 점수, 생성 시각은 입력에 포함하지 않는다.
+
+정규화 파이프라인 (세 필드에 동일하게 적용, 순서 고정):
+
+1. 소문자화 (lowercase)
+2. 앞뒤 공백 제거 (trim)
+3. 연속 공백을 단일 공백으로 축약 (collapse whitespace)
+4. 구두점 제거 (strip punctuation)
+5. 다중 값 필드는 정규화 후 사전순 정렬 (sort)
+
+정규화된 세 값을 고정 구분자로 직렬화한 튜플 문자열을 해시(SHA-256, hex 소문자)하여 중복 판정 키를 산출한다. 따라서 표기 차이(대소문자, 공백 개수, 구두점, 다중 값의 나열 순서)는 키에 영향을 주지 않고, **동일한 정규화 내용은 항상 동일한 키**를 산출한다.
+
+#### User_Profile 식별 해시
+
+식별 해시의 입력은 User_Profile의 **6개 필수 항목 값만**이다: 가용 자본 범위, 주간 가용 시간, 보유 역량·자산, 목표 월 수익, 리스크 허용도, 국가. 선택 항목(`excluded_domains`, `preferred_domains`, `pre_authorized_spend`)과 `created_at`·`updated_at`은 입력에 포함하지 않는다.
+
+필수 항목이 하나라도 변경되면 해시 값이 달라지므로, 동일성의 유효 범위가 **프로필 버전 단위**로 정확히 한정된다. 이는 필수 항목 변경 시 모든 활성 레코드가 "재평가 필요"로 전이되는 규칙(R1.5)과 정합한다: 새 프로필 버전에서의 탐색은 이전 버전의 식별자를 재사용하지 않는다.
+
+#### Identity_Registry (R2.14)
+
+Identity_Registry는 `(User_Profile 식별 해시, 중복 판정 키) → opportunity_id` 매핑을 영속 저장하는 구성요소이다.
+
+- 매 탐색에서 후보에 새 식별자를 부여하기 **전에** 반드시 조회한다.
+- **적중(hit)**: 매핑된 기존 `opportunity_id`를 재사용하고 새 Opportunity_Record를 생성하지 않는다(R2.9).
+- **미적중(miss)**: 새 UUID v4를 부여하고 매핑을 삽입한다.
+- 복합 키에 유니크 제약을 부여하여, 동시 탐색이 겹쳐도 하나의 식별자만 확정된다.
+- 저장은 Persistence_Port를 경유한다(이슈 #25 참조).
+
+#### 비결정론 허용 범위의 명시
+
+| 대상 | 결정론 요구 | 근거 |
+|------|------------|------|
+| 후보 **생성**(어떤 후보가 나오는지, 몇 개가 나오는지) | **요구하지 않음 — 허용된 비결정론** | R2.15 |
+| 중복 판정 키 도출 | **결정론적** | R2.13 |
+| Identity_Registry 조회·식별자 재사용 | **결정론적** | R2.14, R2.9 |
+
+Property 9(Market_Validator 결정론)는 이 메커니즘의 영향을 받지 않는다. Property 9의 키는 `(opportunity_id, Evidence_Item 집합)`이며, `opportunity_id`는 Identity_Registry에 의해 안정적으로 확정되고 Evidence_Item 집합은 해당 레코드에 부착되어 고정된다. 즉 두 입력이 모두 안정적이므로 생성 단계의 비결정론이 검증 단계의 결정론으로 전파되지 않는다.
+
+```typescript
+// 중복 판정 키 도출 입력 (R2.13)
+interface DedupKeyInput {
+  domain: string;                 // 도메인
+  revenue_model_type: string;     // 수익 모델 유형
+  core_value_proposition: string[]; // 핵심 제공 가치 (다중 값 → 정규화 후 정렬)
+}
+
+// 정규화된 튜플 (해시 입력, 감사·디버깅 목적으로 함께 보존)
+interface NormalizedDedupTuple {
+  domain: string;
+  revenue_model_type: string;
+  core_value_proposition: string[]; // 사전순 정렬됨
+}
+
+function normalizeDedupInput(input: DedupKeyInput): NormalizedDedupTuple;
+
+// 동일 NormalizedDedupTuple → 항상 동일 문자열 (SHA-256 hex, 소문자)
+function deriveDedupKey(input: DedupKeyInput): string;
+
+// User_Profile 6개 필수 항목만 입력 (선택 항목·타임스탬프 제외)
+function deriveProfileIdentityHash(profile: UserProfile): string;
+
+interface IdentityRegistryEntry {
+  profile_identity_hash: string;  // deriveProfileIdentityHash 결과
+  dedup_key: string;              // deriveDedupKey 결과
+  opportunity_id: string;         // UUID v4
+  first_assigned_at: string;      // ISO 8601, 최초 부여 시각 (재사용 시 갱신하지 않음)
+}
+
+interface IdentityRegistry {
+  // 조회: 미적중이면 null. 부작용 없음.
+  lookup(
+    profileIdentityHash: string,
+    dedupKey: string
+  ): Promise<IdentityRegistryEntry | null>;
+
+  // 원자적 확보: 미적중이면 새 식별자를 삽입하고 반환,
+  // 적중이면 기존 식별자를 그대로 반환 (reused=true).
+  // 복합 키 유니크 제약으로 동시 삽입 경쟁에서도 단일 식별자만 확정된다.
+  reserve(
+    profileIdentityHash: string,
+    dedupKey: string
+  ): Promise<{ opportunity_id: string; reused: boolean }>;
+}
+```
 
 ### Playbook
 
@@ -861,7 +953,7 @@ Orchestrator의 중단 임계값은 모든 에이전트에 대해 300초이다(R
 
 | 에이전트 | 정상 동작 시간 예산 | Orchestrator 중단 임계값 | 여유 | 근거 |
 |----------|-------------------|------------------------|------|------|
-| Opportunity_Scout | **240초** | 300초 | **60초** | R2.1 (240초 이내 후보 생성) |
+| Opportunity_Scout | **240초 (Scout 자체 강제 하드 캡)** | 300초 | **60초** | R2.1 (240초 절대 상한), R2.11·R2.12 (소진 시 부분 결과) |
 | Realism_Gate | 60초 | 300초 | 240초 | 순수 판정 로직 |
 | Market_Validator | 240초 | 300초 | 60초 | 외부 조회 포함 (30초 타임아웃 × 최대 3회 시도) |
 | Economics_Analyst | 60초 | 300초 | 240초 | 순수 산술 산출 |
@@ -878,6 +970,28 @@ Orchestrator의 중단 임계값은 모든 에이전트에 대해 300초이다(R
 3. **[이슈 #21]** 이전 정의에서 Opportunity_Scout의 탐색 예산과 Orchestrator 중단 임계값이 모두 300초로 동일했다. 이 경우 정상 동작의 상한이 중단 경계와 정확히 일치하므로, 예산을 완전히 소진한 정상 실행이 시간 초과로 중단될 수 있고 R2.1(240초 이내 생성)과 R12.8(300초 초과 시 중단)이 경계에서 충돌한다. Opportunity_Scout 예산을 240초로 축소하여 60초 여유를 확보한다.
 4. 재시도 정책은 여유와 독립적으로 적용된다. 중단 임계값 초과 시 Orchestrator는 동일 입력으로 최대 2회까지 재실행한다(R12.9).
 5. 외부 조회 타임아웃(30초, 최대 2회 재시도 = 최대 3회 시도 → 최대 90초, R16.3)은 해당 에이전트 예산 내부에 포함되어야 한다.
+
+> **[이슈 #25] 체크포인트 커밋은 10단계 전체의 임계 경로상 직렬화 지점이다.** R16.11은 저장 확정이 반환되기 전에 후속 단계를 시작하지 못하게 하므로, 10개 단계 각각의 종료 지점마다 커밋 확정 대기가 실행 흐름에 직렬로 삽입된다. 따라서 위 표의 각 단계 예산은 **자체 연산 시간과 체크포인트 커밋 지연을 함께 수용해야 한다**.
+>
+> **체크포인트 커밋 예산: 1초** (권장값). 이 1초는 해당 단계 예산 **내부에서 차감(carve-out)**되며, 300초 중단 임계값 위에 **추가로 얹지 않는다**. 즉 각 에이전트의 실효 연산 예산은 `표의 예산 − 1초`이다(예: Opportunity_Scout는 후보 생성에 최대 239초, 커밋 확정에 1초). 커밋 예산을 임계값 위에 더하는 방식은 정상 실행이 300초를 넘겨 중단되는 경로를 만들므로 채택하지 않는다.
+>
+> 커밋이 R16.1의 5초 창 내에 확정되지 않으면 해당 단계를 완료로 기록하지 않고 저장 실패를 Audit_Log에 기록한다(R16.12). 이 실패는 단계 연산의 실패와 구분하여 기록한다.
+
+### 탐색 예산 소진 시 우아한 축소 [이슈 #26 해결]
+
+R2.1의 240초는 **Opportunity_Scout 자체가 강제하는 절대 상한**이다. Orchestrator의 300초 중단 임계값에만 의존하지 않는다. 예산 소진은 **타임아웃 오류가 아니라 부분 결과 반환**으로 처리된다(R2.11).
+
+**축소 사다리 (degradation ladder)**:
+
+1. **예산 소진 감지** — 요청 시점부터 240초(실효 239초 + 커밋 1초) 경과
+2. **생성 중단** — 진행 중인 신규 후보 생성을 즉시 중단하고, 미완성 후보는 결과에 포함하지 않는다
+3. **확보 후보에 필터 전량 적용** — 그 시점까지 확보된 후보에 대해 축약 없이 다음 4개 필터를 모두 적용한다(R2.12): 근거 유효성 판정(R2.3, 무효 시 "근거 미확보" 표시), 자본 초과 제외(R2.5), 주간 소요 시간 초과 제외(R2.6), Prohibited_Category·제외 도메인 제외(R2.7)
+4. **부족 판정** — 필터 적용 후 "근거 미확보"로 표시되지 않은 유효 후보가 **5개 미만**이면 R2.8을 적용한다: 확보된 후보 수, 부족한 후보 수, 제외 사유 분류를 사용자에게 제시하고 **후속 단계를 시작하지 않는다**
+5. **정상 반환** — 유효 후보가 5개 이상이면 확보된 후보와 예산 소진 사실을 함께 제시하고 다음 단계로 진행한다
+
+> **예산 계층 관계**: Scout 240초(자체 소프트 랜딩) **<** Orchestrator 300초(하드 중단). Scout는 자신의 상한에 도달하면 스스로 부분 결과를 확정하여 반환하므로, **정상 동작에서 Opportunity_Scout가 Orchestrator 중단의 원인이 되는 경우는 없다**. Orchestrator의 300초 중단은 Scout 내부 하드 캡 자체가 동작하지 않은 비정상 상황에 대한 2차 방어선이다.
+>
+> 3단계의 필터는 예산 소진 여부와 무관하게 동일하게 적용된다. 즉 부분 결과라는 사실이 근거·자본·시간·금지 카테고리 판정을 느슨하게 하는 근거가 되지 않는다.
 
 ### 오류 분류 체계
 
@@ -916,6 +1030,68 @@ flowchart TD
 2. **재개 시 복원**: 마지막 체크포인트의 다음 단계부터 시작
 3. **이미 완료된 단계**: 재실행하지 않고 기존 산출물 유지
 4. **체크포인트 없는 경우**: 첫 번째 단계(탐색)부터 신규 실행
+
+### Persistence_Port와 기본 저장 어댑터 [이슈 #25 해결]
+
+R16.10~R16.12는 체크포인트 저장을 Persistence_Port 계약을 통해 수행하고, 계약이 **저장 확정(커밋 확정) 시점을 호출자에게 반환**하며, 확정이 반환되지 않은 체크포인트를 완료로 간주하지 않을 것을 요구한다. 요구사항은 저장 기술을 지정하지 않으므로 설계에서 구체 어댑터를 확정한다.
+
+#### 기본 어댑터 선택: SQLite
+
+**SQLite**를 기본 어댑터로 채택한다. 단일 파일 임베디드 저장소로서 트랜잭션과 커밋 시 fsync 내구성을 제공하며, 단일 사용자 시스템에 외부 서비스 의존을 추가하지 않는다. 커밋 경계가 명확하므로 "커밋 확정 시각"을 호출자에게 반환하는 계약을 별도 장치 없이 구현할 수 있다.
+
+```typescript
+// 커밋 확정 결과 — 저장 확정 시점을 호출자에게 반환 (R16.10)
+interface CommitConfirmation {
+  committed: true;
+  committed_at: string;      // ISO 8601 UTC, 밀리초. 커밋 완료 직후 측정
+  latency_ms: number;        // 단계 완료 판정 시각 → committed_at 경과 시간 (R16.1)
+}
+
+interface CheckpointRecord {
+  opportunity_id: string;
+  last_completed_stage: StageName;
+  stage_completed_at: string;   // 단계 완료 판정 시각 (ISO 8601)
+  artifact_ids: string[];       // 단계 산출물 식별자
+}
+
+interface PersistencePort {
+  // 커밋이 동기 내구성으로 확정된 후에만 resolve된다.
+  // 확정 실패·타임아웃 시 reject하며, 호출자는 단계를 완료로 기록하지 않는다 (R16.11, R16.12)
+  saveCheckpoint(
+    record: CheckpointRecord,
+    deadlineMs: number          // 기본 5000 (R16.1)
+  ): Promise<CommitConfirmation>;
+
+  loadLastCheckpoint(opportunityId: string): Promise<CheckpointRecord | null>;
+
+  // Audit_Log도 동일 포트를 경유한다. 추가만 가능하다.
+  appendAuditEntry(entry: AuditLogEntry): Promise<CommitConfirmation>;
+
+  // Identity_Registry 매핑 영속화 (R2.14) — 복합 키 유니크 제약으로 보호
+  reserveIdentity(
+    profileIdentityHash: string,
+    dedupKey: string
+  ): Promise<{ opportunity_id: string; reused: boolean; confirmation: CommitConfirmation }>;
+}
+```
+
+**SqlitePersistenceAdapter**: `PersistencePort`의 기본 구현. 단일 데이터베이스 파일에 체크포인트 테이블, 감사 테이블, Identity_Registry 테이블을 함께 보관한다. `journal_mode=WAL`, `synchronous=FULL`로 구성하여 커밋 반환이 물리 저장 확정 이후에만 발생하도록 한다. 포트 인터페이스를 유지하므로 이후 다른 저장 기술로 교체할 때 호출자 코드는 변경되지 않는다.
+
+#### 내구성 규칙
+
+1. **확정 정의**: 쓰기는 트랜잭션 커밋이 **동기 내구성(synchronous durability) 설정 하에서 완료된 후에만** 확정으로 인정한다. 애플리케이션 버퍼 기록이나 비동기 플러시 예약은 확정이 아니다.
+2. **측정 구간**: R16.1의 5초 창은 **단계 완료 판정 시각부터 커밋 확정 시각까지** 측정한다. 저장 호출 시작 시각이 아니라 단계 완료 판정 시각이 기준점이다.
+3. **완료 판정 순서**: 커밋 확정이 반환되기 전에는 해당 단계를 완료로 간주하지 않고 후속 단계를 시작하지 않는다(R16.11).
+4. **확정 실패**: 5초 이내에 확정되지 않으면 단계를 완료로 기록하지 않고, 저장 실패를 Audit_Log에 기록하며 직전 완료 상태를 유지한다(R16.12).
+5. **임계 경로**: 위 3번 규칙에 의해 커밋 확정은 10단계 전체의 직렬화 지점이 된다. 단계 예산 내부에서 1초를 커밋 예산으로 차감하는 규칙은 "시간 예산 표" 절의 이슈 #25 노트를 따른다.
+
+#### Audit_Log의 추가 전용 강제 (Property 19)
+
+Audit_Log도 Persistence_Port를 경유하며, 노출되는 연산은 `appendAuditEntry` 하나뿐이다. 추가 전용 보장은 **어댑터 계층에서 강제**한다:
+
+- 감사 테이블에 대해 어댑터는 `INSERT`와 `SELECT`만 발행하고, **`UPDATE`·`DELETE` 문을 어떤 경로에서도 발행하지 않는다**.
+- `sequence_number`에 유니크 제약을 부여하고 삽입은 단일 트랜잭션 내에서 `max(sequence_number) + 1`로 확정하여, 정확히 1씩 증가하는 단조성을 보장한다.
+- 감사 항목 삽입은 이후 어떤 연산으로도 값이 변경되지 않으므로, Property 19의 (2) 기존 항목 불변성과 (3) 순번 단조 증가가 저장 계층에서 구조적으로 보장된다.
 
 ### 멱등성 보장 [이슈 #10, #20 상세]
 
@@ -1120,6 +1296,16 @@ Property 25~28은 시스템의 **안전 임계 불변식**이다. 각각 승인 
 
 **Validates: Requirements 10.9, 13.12**
 
+### 기능 속성 (추가) [이슈 #24 해결]
+
+Property 29는 안전 속성이 아닌 **기능 속성**이며, 이슈 #24의 기회 동일성 판정 메커니즘을 검증한다. 안전 속성 게이팅 규칙(Property 25~28)의 대상이 아니다.
+
+### Property 29: 기회 식별자 재사용 결정론
+
+*For any* 동일 User_Profile 식별 해시와 동일 정규화 기회 내용에 대해, 반복 탐색 시 산출되는 중복 판정 키가 동일하고 Identity_Registry 조회 결과 동일한 기회 식별자가 재사용되며, 정규화 내용이 다른 후보에는 서로 다른 기회 식별자가 부여된다.
+
+**Validates: Requirements 2.9, 2.13, 2.14, 2.15**
+
 
 ## Testing Strategy
 
@@ -1134,7 +1320,7 @@ Property 25~28은 시스템의 **안전 임계 불변식**이다. 각각 승인 
 ### PBT 라이브러리 선택
 
 - **TypeScript**: `fast-check` (성숙하고 풍부한 Arbitrary 제공)
-- 총 **28개** correctness property, 각각을 **단일** property-based test로 구현
+- 총 **29개** correctness property, 각각을 **단일** property-based test로 구현
 - 각 property test: 최소 100회 반복 (안전 속성 Property 25~28은 최소 500회 권장)
 - 태그 형식: `Feature: revenue-engine-agent-team, Property {N}: {title}`
 - property-based testing을 직접 구현하지 않고 `fast-check`를 사용한다
@@ -1160,7 +1346,7 @@ Property 25~28은 시스템의 **안전 임계 불변식**이다. 각각 승인 
 
 | 계층 | 대상 | 도구 | 커버리지 목표 |
 |------|------|------|-------------|
-| Property Tests | **28개** correctness properties (Property 1~24 기능 속성 + **Property 25~28 안전 속성**) | fast-check | 각 property 100+ iterations |
+| Property Tests | **29개** correctness properties (Property 1~24·29 기능 속성 + **Property 25~28 안전 속성**) | fast-check | 각 property 100+ iterations |
 | Unit Tests | 에이전트별 핵심 로직 | vitest | 경계값, 에러 경로 |
 | Integration Tests | Handoff_Contract 검증, 파이프라인 흐름 | vitest + mock | 10단계 순차 흐름 |
 | E2E Tests | 사용자 시나리오 (프로필→탐색→실행) | 수동/자동화 | Happy path + 주요 실패 경로 |
